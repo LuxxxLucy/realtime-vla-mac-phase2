@@ -35,9 +35,7 @@
                            [NSString stringWithFormat:@"missing: %@", path]}];
             return NO;
         }
-        NSURL* compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:error];
-        if (!compiled) return NO;
-        MLModel* m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:error];
+        MLModel* m = Pi0CompileAndLoad(path, cfg, error);
         if (!m) return NO;
         [arr addObject:m];
     }

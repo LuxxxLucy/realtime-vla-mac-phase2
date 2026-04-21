@@ -29,10 +29,8 @@
                        [NSString stringWithFormat:@"missing V mlpackage in %@", _modelsDir]}];
         return NO;
     }
-    NSURL* compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:error];
-    if (!compiled) return NO;
     MLModelConfiguration* cfg = Pi0MakeConfig(engine);
-    MLModel* m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:error];
+    MLModel* m = Pi0CompileAndLoad(path, cfg, error);
     if (!m) return NO;
     _models[engine] = m;
     _inName[engine]  = m.modelDescription.inputDescriptionsByName.allKeys.firstObject;

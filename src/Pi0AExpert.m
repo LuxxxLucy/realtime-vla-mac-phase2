@@ -20,9 +20,7 @@ static NSString* findPackage(NSString* modelsDir, NSString* engineName, NSString
 }
 
 static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSError** error) {
-    NSURL* compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:error];
-    if (!compiled) return nil;
-    return [MLModel modelWithContentsOfURL:compiled configuration:cfg error:error];
+    return Pi0CompileAndLoad(path, cfg, error);
 }
 
 - (instancetype)initWithModelsDir:(NSString*)modelsDir
