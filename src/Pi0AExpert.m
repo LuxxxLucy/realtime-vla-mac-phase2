@@ -42,8 +42,7 @@ static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSErro
 
 - (BOOL)preloadEngine:(Pi0Engine)engine error:(NSError**)error {
     if (_layersE[engine]) return YES;
-    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = Pi0ComputeUnitsFor(engine);
+    MLModelConfiguration* cfg = Pi0MakeConfig(engine);
     NSString* eng = Pi0EngineName(engine);
 
     NSMutableArray<MLModel*>* layers = [NSMutableArray arrayWithCapacity:_layerCount];

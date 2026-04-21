@@ -21,6 +21,19 @@ static inline MLComputeUnits Pi0ComputeUnitsFor(Pi0Engine e) {
     }
 }
 
+// Build a configuration with computeUnits set and the FastPrediction
+// specialization hint applied (L7). macOS 15.0+; older systems fall back
+// to the default strategy silently.
+static inline MLModelConfiguration* Pi0MakeConfig(Pi0Engine e) {
+    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = Pi0ComputeUnitsFor(e);
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        cfg.optimizationHints.specializationStrategy =
+            MLSpecializationStrategyFastPrediction;
+    }
+    return cfg;
+}
+
 static inline NSString* Pi0EngineName(Pi0Engine e) {
     switch (e) {
         case Pi0EngineANE: return @"ane";

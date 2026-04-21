@@ -23,8 +23,7 @@
 - (BOOL)preloadEngine:(Pi0Engine)engine error:(NSError**)error {
     if (_perEngine[engine]) return YES;
     NSFileManager* fm = [NSFileManager defaultManager];
-    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = Pi0ComputeUnitsFor(engine);
+    MLModelConfiguration* cfg = Pi0MakeConfig(engine);
 
     NSMutableArray<MLModel*>* arr = [NSMutableArray arrayWithCapacity:_layerCount];
     for (NSUInteger i = 0; i < _layerCount; ++i) {

@@ -31,8 +31,7 @@
     }
     NSURL* compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:error];
     if (!compiled) return NO;
-    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = Pi0ComputeUnitsFor(engine);
+    MLModelConfiguration* cfg = Pi0MakeConfig(engine);
     MLModel* m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:error];
     if (!m) return NO;
     _models[engine] = m;
