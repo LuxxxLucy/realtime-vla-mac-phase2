@@ -9,6 +9,7 @@
 #import "Pi0VEncoder.h"
 #import "Pi0LPrefixKV.h"
 #import "Pi0AExpert.h"
+#import "Pi0VerifyPlan.h"
 
 #include "bench.h"
 
@@ -28,7 +29,9 @@ static void usage(void) {
         "                                                    [--engine ane|gpu|cpu] [--warmup N] [--iters N] [--bench-json P]\n"
         "  pi0_cli pipeline <models> <image.bin> <prefix.bin> <state.bin> <noise.bin> <out-dir>\n"
         "                                                    [--v-engine E] [--l-engine E] [--ae-engine E] [--iters N]\n"
-        "                                                    # concurrent-engine schedule: V ‖ L ‖ AE across frames\n",
+        "                                                    # concurrent-engine schedule: V ‖ L ‖ AE across frames\n"
+        "  pi0_cli verify-plan <models> <stage> [--engine ane|gpu|cpu]\n"
+        "                                                    # MLComputePlan op-device tally for a stage's mlpackages (L11)\n",
         stderr);
 }
 
@@ -412,15 +415,36 @@ static int cmd_pipeline(int argc, char** argv) {
     return 0;
 }
 
+// verify-plan: MLComputePlan op-device tally for one stage's mlpackages.
+// Probes macOS 26.3 Finding 6 — silent rerouting away from the requested
+// compute unit. Gate: 100 % of L ops on ANE under --engine ane.
+static int cmd_verify_plan(int argc, char** argv) {
+    if (argc < 4) { usage(); return 64; }
+    NSString* models = @(argv[2]);
+    NSString* stage  = @(argv[3]);
+
+    const char* engine = "ane";
+    for (int i = 4; i < argc; )
+        i = parse_common_flag(argc, argv, i, &engine, NULL, NULL, NULL,
+                              NULL, NULL, NULL);
+
+    Pi0Engine e = engine_from_c(engine);
+    NSError* err = nil;
+    BOOL ok = Pi0VerifyPlanForStage(models, stage, e, &err);
+    if (err) die(err, "verify-plan");
+    return ok ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) { usage(); return 64; }
         const char* cmd = argv[1];
-        if (strcmp(cmd, "hello")    == 0) return cmd_hello();
-        if (strcmp(cmd, "v")        == 0) return cmd_v(argc, argv);
-        if (strcmp(cmd, "l")        == 0) return cmd_l(argc, argv);
-        if (strcmp(cmd, "ae")       == 0) return cmd_ae(argc, argv);
-        if (strcmp(cmd, "pipeline") == 0) return cmd_pipeline(argc, argv);
+        if (strcmp(cmd, "hello")       == 0) return cmd_hello();
+        if (strcmp(cmd, "v")           == 0) return cmd_v(argc, argv);
+        if (strcmp(cmd, "l")           == 0) return cmd_l(argc, argv);
+        if (strcmp(cmd, "ae")          == 0) return cmd_ae(argc, argv);
+        if (strcmp(cmd, "pipeline")    == 0) return cmd_pipeline(argc, argv);
+        if (strcmp(cmd, "verify-plan") == 0) return cmd_verify_plan(argc, argv);
         fprintf(stderr, "unknown subcommand: %s\n", cmd);
         usage();
         return 64;
