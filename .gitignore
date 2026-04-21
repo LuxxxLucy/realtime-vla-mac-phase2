@@ -1,0 +1,10 @@
+build/
+models
+weights
+reference
+results/*
+!results/.gitkeep
+.venv/
+__pycache__/
+*.o
+*.d
