@@ -14,21 +14,29 @@ typedef NS_ENUM(NSInteger, Pi0Engine) {
 
 FOUNDATION_EXPORT NSString* const Pi0ErrorDomain;
 
-// Compile an mlpackage into an mlmodelc bundle, track the compiled URL so
-// it is removed on process exit, and load it into an MLModel. Replaces the
-// [MLModel compileModelAtURL:] + [MLModel modelWithContentsOfURL:] pair so
-// every site participates in the auto-cleanup — compileModelAtURL writes
-// into /var/folders/…/T/ and never removes its output, so uncurated use
-// accumulates ~800 MB per V load, ~70 MB per L block. 262 GB over a few
-// weeks of phase1 iteration, observed 2026-04-21.
+// Return the compiled .mlmodelc URL for an mlpackage, taking a cache hit
+// when one is available. Cache key = (mlpackage file-tree fingerprint,
+// computeUnits, specialization strategy, kern.osversion). Root lives at
+// ~/Library/Caches/pi0_cli/coreml-cache/<key>.mlmodelc. On miss the
+// output of compileModelAtURL: is atomically moved into the cache, so
+// TMPDIR scratch directories no longer leak and the e5rt bundle-cache
+// stops growing 12 GB/run (before: fresh UUID every compile invalidated
+// the e5rt key; after: stable path, stable key).
+NSURL* _Nullable Pi0CompiledURLForPackage(NSString* packagePath,
+                                          MLModelConfiguration* cfg,
+                                          NSError* _Nullable * _Nullable error)
+    NS_REFINED_FOR_SWIFT;
+
+// Compile an mlpackage into an mlmodelc bundle via the persistent cache
+// above, then load it into an MLModel under the supplied configuration.
 MLModel* _Nullable Pi0CompileAndLoad(NSString* packagePath,
                                      MLModelConfiguration* cfg,
                                      NSError* _Nullable * _Nullable error)
     NS_REFINED_FOR_SWIFT;
 
-// Register an mlmodelc URL for removal on process exit. Pi0CompileAndLoad
-// uses this internally; callers that invoke compileModelAtURL: directly
-// (e.g. MLComputePlan load sites) should register too.
+// Belt-and-suspenders: register an mlmodelc URL for atexit removal.
+// Used only by paths that still call compileModelAtURL: directly
+// outside the cache helpers above.
 void Pi0RegisterCompiledURLForCleanup(NSURL* compiledURL);
 
 // Utility: MLComputeUnits for an engine (keeps the mapping in one place).

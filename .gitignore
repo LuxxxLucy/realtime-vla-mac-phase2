@@ -8,3 +8,7 @@ results/*
 __pycache__/
 *.o
 *.d
+
+# Phase 2 experiment outputs — large regenerable mlpackages only.
+# Logs (.log/.txt) and notes (.md) are committed: small and the canonical record.
+experiments/*/outputs/

@@ -2,10 +2,27 @@
 
 @implementation Pi0AExpert {
     NSString* _modelsDir;
-    // per-engine slots
+    // per-engine model slots
     NSArray<MLModel*>* _layersE[3];
     MLModel* _embedSuffixE[3];
     MLModel* _aeOutE[3];
+
+    // Per-engine preallocated output backings + MLPredictionOptions.
+    // Every AE run reuses these — zero MLMultiArray allocation inside the
+    // 10-step Euler loop once preloadEngine: has been called. Ping-pong
+    // slots for per-layer y handle the i → i+1 read/write dependency.
+    MLMultiArray* _suffixArrE[3];
+    MLMultiArray* _slotA_E[3];
+    MLMultiArray* _slotB_E[3];
+    MLMultiArray* _vTArrE[3];
+    MLPredictionOptions* _embOptsE[3];
+    MLPredictionOptions* _layerOptsSlotA_E[3];
+    MLPredictionOptions* _layerOptsSlotB_E[3];
+    MLPredictionOptions* _outOptsE[3];
+
+    // Shared scratch (engine-independent, CPU-resident).
+    MLMultiArray* _timeArr;    // [1] fp16, scalar for embed_suffix's time input.
+    Pi0Tensor*    _xT;         // noise-copied at start of each call, Euler target.
 }
 
 static NSString* findPackage(NSString* modelsDir, NSString* engineName, NSString* suffix) {
@@ -19,10 +36,6 @@ static NSString* findPackage(NSString* modelsDir, NSString* engineName, NSString
     return nil;
 }
 
-static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSError** error) {
-    return Pi0CompileAndLoad(path, cfg, error);
-}
-
 - (instancetype)initWithModelsDir:(NSString*)modelsDir
                            nLayer:(NSUInteger)nLayer
                             error:(NSError**)error
@@ -33,9 +46,22 @@ static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSErro
         _nSteps = 10;
         for (int i = 0; i < 3; ++i) {
             _layersE[i] = nil; _embedSuffixE[i] = nil; _aeOutE[i] = nil;
+            _suffixArrE[i] = nil; _slotA_E[i] = nil; _slotB_E[i] = nil; _vTArrE[i] = nil;
+            _embOptsE[i] = nil; _layerOptsSlotA_E[i] = nil; _layerOptsSlotB_E[i] = nil; _outOptsE[i] = nil;
         }
     }
     return self;
+}
+
+// Extract a fixed fp16 MLMultiArray for an output port from a model's
+// description. Returns nil if the shape is not fixed.
+static MLMultiArray* allocBacking(MLModel* m, NSString* outName, NSError** error) {
+    MLFeatureDescription* d = m.modelDescription.outputDescriptionsByName[outName];
+    if (!d || !d.multiArrayConstraint) return nil;
+    NSArray<NSNumber*>* shape = d.multiArrayConstraint.shape;
+    if (!shape.count) return nil;
+    Pi0Tensor* t = [Pi0Tensor zerosWithShape:shape error:error];
+    return t.array;
 }
 
 - (BOOL)preloadEngine:(Pi0Engine)engine error:(NSError**)error {
@@ -54,7 +80,7 @@ static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSErro
                                                        eng, suffix]}];
             return NO;
         }
-        MLModel* m = compileAndLoad(path, cfg, error);
+        MLModel* m = Pi0CompileAndLoad(path, cfg, error);
         if (!m) return NO;
         [layers addObject:m];
     }
@@ -65,14 +91,59 @@ static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSErro
             userInfo:@{NSLocalizedDescriptionKey:@"missing AE embed_suffix or out"}];
         return NO;
     }
-    MLModel* emb = compileAndLoad(embPath, cfg, error);
+    MLModel* emb = Pi0CompileAndLoad(embPath, cfg, error);
     if (!emb) return NO;
-    MLModel* out = compileAndLoad(outPath, cfg, error);
+    MLModel* out = Pi0CompileAndLoad(outPath, cfg, error);
     if (!out) return NO;
+
+    // Preallocate output backings using the models' declared output shapes.
+    MLMultiArray* suffixBack = allocBacking(emb, @"suffix_embs", error);
+    if (!suffixBack) {
+        if (error && !*error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:35
+            userInfo:@{NSLocalizedDescriptionKey:@"embed_suffix has no fixed suffix_embs shape"}];
+        return NO;
+    }
+    MLMultiArray* slotA = allocBacking(layers.firstObject, @"y", error);
+    MLMultiArray* slotB = allocBacking(layers.firstObject, @"y", error);
+    if (!slotA || !slotB) {
+        if (error && !*error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:36
+            userInfo:@{NSLocalizedDescriptionKey:@"ae_blk00 has no fixed y shape"}];
+        return NO;
+    }
+    MLMultiArray* vTBack = allocBacking(out, @"v_t", error);
+    if (!vTBack) {
+        if (error && !*error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:37
+            userInfo:@{NSLocalizedDescriptionKey:@"ae_out has no fixed v_t shape"}];
+        return NO;
+    }
+
+    MLPredictionOptions* embOpts = [[MLPredictionOptions alloc] init];
+    embOpts.outputBackings = @{@"suffix_embs": suffixBack};
+    MLPredictionOptions* layerOptsA = [[MLPredictionOptions alloc] init];
+    layerOptsA.outputBackings = @{@"y": slotA};
+    MLPredictionOptions* layerOptsB = [[MLPredictionOptions alloc] init];
+    layerOptsB.outputBackings = @{@"y": slotB};
+    MLPredictionOptions* outOpts = [[MLPredictionOptions alloc] init];
+    outOpts.outputBackings = @{@"v_t": vTBack};
+
+    // Shared scratch (one-time).
+    if (!_timeArr) {
+        Pi0Tensor* t = [Pi0Tensor zerosWithShape:@[@1] error:error];
+        if (!t) return NO;
+        _timeArr = t.array;
+    }
 
     _layersE[engine] = layers;
     _embedSuffixE[engine] = emb;
     _aeOutE[engine] = out;
+    _suffixArrE[engine] = suffixBack;
+    _slotA_E[engine] = slotA;
+    _slotB_E[engine] = slotB;
+    _vTArrE[engine] = vTBack;
+    _embOptsE[engine] = embOpts;
+    _layerOptsSlotA_E[engine] = layerOptsA;
+    _layerOptsSlotB_E[engine] = layerOptsB;
+    _outOptsE[engine] = outOpts;
     return YES;
 }
 
@@ -87,79 +158,82 @@ static MLModel* compileAndLoad(NSString* path, MLModelConfiguration* cfg, NSErro
     NSArray<MLModel*>* layers = _layersE[engine];
     MLModel* embedSuffix = _embedSuffixE[engine];
     MLModel* aeOut = _aeOutE[engine];
+    MLMultiArray* suffixArr = _suffixArrE[engine];
+    MLMultiArray* slotA = _slotA_E[engine];
+    MLMultiArray* slotB = _slotB_E[engine];
+    MLMultiArray* vTArr = _vTArrE[engine];
+    MLPredictionOptions* embOpts = _embOptsE[engine];
+    MLPredictionOptions* layerOptsA = _layerOptsSlotA_E[engine];
+    MLPredictionOptions* layerOptsB = _layerOptsSlotB_E[engine];
+    MLPredictionOptions* outOpts = _outOptsE[engine];
 
-    Pi0Tensor* xT = [noise cloneWithError:error];
-    if (!xT) return nil;
+    if (!_xT || ![_xT.array.shape isEqualToArray:noise.array.shape]) {
+        _xT = [Pi0Tensor zerosWithShape:noise.array.shape error:error];
+        if (!_xT) return nil;
+    }
+    memcpy(_xT.array.dataPointer, noise.array.dataPointer, _xT.byteCount);
 
     const int N = (int)_nSteps;
     const float dt = -1.0f / (float)N;
     float tScalar = 1.0f;
 
     for (int step = 0; step < N; ++step) {
-        MLMultiArray* timeArr = [[MLMultiArray alloc]
-            initWithShape:@[@1] dataType:MLMultiArrayDataTypeFloat16 error:error];
-        if (!timeArr) return nil;
-        ((__fp16*)timeArr.dataPointer)[0] = (__fp16)tScalar;
+        ((__fp16*)_timeArr.dataPointer)[0] = (__fp16)tScalar;
 
         MLDictionaryFeatureProvider* embProv =
             [[MLDictionaryFeatureProvider alloc]
                 initWithDictionary:@{
                     @"state_workaround": state.array,
-                    @"noisy_actions": xT.array,
-                    @"time": timeArr,
+                    @"noisy_actions":    _xT.array,
+                    @"time":             _timeArr,
                 } error:error];
         if (!embProv) return nil;
-        id<MLFeatureProvider> er = [embedSuffix predictionFromFeatures:embProv error:error];
+        id<MLFeatureProvider> er = [embedSuffix predictionFromFeatures:embProv
+                                                                options:embOpts
+                                                                  error:error];
         if (!er) return nil;
-        MLMultiArray* suffix = [er featureValueForName:@"suffix_embs"].multiArrayValue;
-        if (!suffix) {
-            if (error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:32
-                userInfo:@{NSLocalizedDescriptionKey:@"embed_suffix missing output"}];
-            return nil;
-        }
+        // Output backing routes embed_suffix's "suffix_embs" into suffixArr,
+        // so reading from suffixArr is safe regardless of what
+        // [er featureValueForName:@"suffix_embs"] returns.
+        MLMultiArray* cur = suffixArr;
 
         for (NSUInteger i = 0; i < _layerCount; ++i) {
             MLDictionaryFeatureProvider* prov =
                 [[MLDictionaryFeatureProvider alloc]
                     initWithDictionary:@{
-                        @"suffix_hidden": suffix,
-                        @"prefix_k": prefixK[i].array,
-                        @"prefix_v": prefixV[i].array,
+                        @"suffix_hidden": cur,
+                        @"prefix_k":      prefixK[i].array,
+                        @"prefix_v":      prefixV[i].array,
                     } error:error];
             if (!prov) return nil;
-            id<MLFeatureProvider> r = [layers[i] predictionFromFeatures:prov error:error];
+            // Alternate ping-pong slots so the write target ≠ current read buffer.
+            MLPredictionOptions* opts = (i % 2 == 0) ? layerOptsA : layerOptsB;
+            MLMultiArray* nextOut    = (i % 2 == 0) ? slotA       : slotB;
+            id<MLFeatureProvider> r = [layers[i] predictionFromFeatures:prov
+                                                                 options:opts
+                                                                   error:error];
             if (!r) return nil;
-            suffix = [r featureValueForName:@"y"].multiArrayValue;
-            if (!suffix) {
-                if (error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:33
-                    userInfo:@{NSLocalizedDescriptionKey:
-                               [NSString stringWithFormat:@"ae_blk%02lu missing y", (unsigned long)i]}];
-                return nil;
-            }
+            cur = nextOut;
         }
 
         MLDictionaryFeatureProvider* outProv =
             [[MLDictionaryFeatureProvider alloc]
-                initWithDictionary:@{@"suffix_out": suffix} error:error];
+                initWithDictionary:@{@"suffix_out": cur} error:error];
         if (!outProv) return nil;
-        id<MLFeatureProvider> or_ = [aeOut predictionFromFeatures:outProv error:error];
+        id<MLFeatureProvider> or_ = [aeOut predictionFromFeatures:outProv
+                                                          options:outOpts
+                                                            error:error];
         if (!or_) return nil;
-        MLMultiArray* vT = [or_ featureValueForName:@"v_t"].multiArrayValue;
-        if (!vT) {
-            if (error) *error = [NSError errorWithDomain:Pi0ErrorDomain code:34
-                userInfo:@{NSLocalizedDescriptionKey:@"ae_out missing v_t"}];
-            return nil;
-        }
 
-        NSUInteger count = xT.count;
-        __fp16* xb = (__fp16*)xT.array.dataPointer;
-        const __fp16* vb = (const __fp16*)vT.dataPointer;
+        NSUInteger count = _xT.count;
+        __fp16* xb = (__fp16*)_xT.array.dataPointer;
+        const __fp16* vb = (const __fp16*)vTArr.dataPointer;
         __fp16 dth = (__fp16)dt;
         for (NSUInteger k = 0; k < count; ++k) xb[k] = xb[k] + dth * vb[k];
 
         tScalar += dt;
     }
-    return xT;
+    return _xT;
 }
 
 @end

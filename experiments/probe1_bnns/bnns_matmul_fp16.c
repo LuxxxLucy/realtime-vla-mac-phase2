@@ -1,4 +1,4 @@
-// probes/bnns_matmul_fp16.c — Probe 1 from apple-silicon-next-steps.md
+// experiments/probe1_bnns/bnns_matmul_fp16.c — Probe 1 from apple-silicon-next-steps.md
 //
 // Measure BNNSMatMul fp16 throughput on (M, K) x (K, N) on this machine.
 // Gates lever L2 (BNNSMatMul-based AE on CPU targeting ≤200 ms). The
@@ -9,7 +9,7 @@
 //
 // Build (stand-alone, no links to the rest of the project):
 //   cc -O3 -arch arm64 -std=c11 -Wno-deprecated-declarations \
-//       -o build/probe_bnns_matmul_fp16 probes/bnns_matmul_fp16.c \
+//       -o build/probe_bnns_matmul_fp16 experiments/probe1_bnns/bnns_matmul_fp16.c \
 //       -framework Accelerate
 //
 // Run:

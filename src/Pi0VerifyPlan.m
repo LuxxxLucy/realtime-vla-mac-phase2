@@ -58,12 +58,11 @@ BOOL Pi0VerifyPlanForPackage(NSString* packagePath,
 {
     memset(tally, 0, sizeof(*tally));
 
-    NSURL* compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:packagePath] error:error];
-    if (!compiled) return NO;
-    Pi0RegisterCompiledURLForCleanup(compiled);
-
     MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
     cfg.computeUnits = cu;
+
+    NSURL* compiled = Pi0CompiledURLForPackage(packagePath, cfg, error);
+    if (!compiled) return NO;
 
     __block MLComputePlan* plan = nil;
     __block NSError* planErr = nil;
