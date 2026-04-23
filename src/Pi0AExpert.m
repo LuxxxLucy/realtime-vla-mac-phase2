@@ -154,6 +154,19 @@ static MLMultiArray* allocBacking(MLModel* m, NSString* outName, NSError** error
                       engine:(Pi0Engine)engine
                        error:(NSError**)error
 {
+    return [self runWithPrefixK:prefixK prefixV:prefixV state:state noise:noise
+                         engine:engine triggerStep:-1 triggerSema:nil error:error];
+}
+
+- (Pi0Tensor*)runWithPrefixK:(NSArray<Pi0Tensor*>*)prefixK
+                     prefixV:(NSArray<Pi0Tensor*>*)prefixV
+                       state:(Pi0Tensor*)state
+                       noise:(Pi0Tensor*)noise
+                      engine:(Pi0Engine)engine
+                 triggerStep:(int)triggerStep
+                 triggerSema:(dispatch_semaphore_t)triggerSema
+                       error:(NSError**)error
+{
     if (![self preloadEngine:engine error:error]) return nil;
     NSArray<MLModel*>* layers = _layersE[engine];
     MLModel* embedSuffix = _embedSuffixE[engine];
@@ -176,6 +189,16 @@ static MLMultiArray* allocBacking(MLModel* m, NSString* outName, NSError** error
     const int N = (int)_nSteps;
     const float dt = -1.0f / (float)N;
     float tScalar = 1.0f;
+
+    // triggerStep = -1 sentinel: fire signal immediately (before any Euler
+    // step runs) so V_{t+1} can race AE_t from the start. Equivalent to
+    // waiting on aeStarted[idx-1] with offset=0 — matches the shipped
+    // closed-loop controller at slack≥40 (which clamps offset to 0 here).
+    // Useful for comparing event-driven vs time-based stagger head-to-head
+    // under thermal drift without wall-clock estimation.
+    if (triggerSema && triggerStep == -1) {
+        dispatch_semaphore_signal(triggerSema);
+    }
 
     for (int step = 0; step < N; ++step) {
         ((__fp16*)_timeArr.dataPointer)[0] = (__fp16)tScalar;
@@ -238,6 +261,22 @@ static MLMultiArray* allocBacking(MLModel* m, NSString* outName, NSError** error
         }
 
         tScalar += dt;
+
+        // Event-driven stagger hook: fire exactly once after the configured
+        // Euler step completes. V_{t+1} blocks on this in main.m's async path
+        // so the inter-frame offset self-calibrates to AE's actual duration
+        // (step K lands at fraction (K+1)/N of AE's wall time regardless of
+        // thermal drift) instead of depending on a time-based estimate.
+        if (triggerSema && step == triggerStep) {
+            dispatch_semaphore_signal(triggerSema);
+        }
+    }
+    // If the trigger step was >= N (invalid) but a semaphore was still
+    // provided, signal at AE end so callers never deadlock. (triggerStep ==
+    // -1 was already handled at loop entry; negatives other than -1 fall
+    // through to here as a safe no-op + signal.)
+    if (triggerSema && triggerStep != -1 && (triggerStep < 0 || triggerStep >= N)) {
+        dispatch_semaphore_signal(triggerSema);
     }
     return _xT;
 }

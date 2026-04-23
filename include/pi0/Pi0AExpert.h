@@ -27,6 +27,20 @@ NS_ASSUME_NONNULL_BEGIN
                                engine:(Pi0Engine)engine
                                 error:(NSError**)error;
 
+// Extended variant: when triggerSema != nil, signals the semaphore exactly
+// once right after Euler step `triggerStep` completes (0-indexed over nSteps).
+// Intended for event-driven inter-frame staggering — V_{t+1} waits on this
+// signal to fire at a phase-fraction of AE_t rather than a fixed wall time.
+// triggerStep < 0 or >= nSteps → no signal fired (behaves as the base variant).
+- (nullable Pi0Tensor*)runWithPrefixK:(NSArray<Pi0Tensor*>*)prefixK
+                              prefixV:(NSArray<Pi0Tensor*>*)prefixV
+                                state:(Pi0Tensor*)state
+                                noise:(Pi0Tensor*)noise
+                               engine:(Pi0Engine)engine
+                          triggerStep:(int)triggerStep
+                          triggerSema:(nullable dispatch_semaphore_t)triggerSema
+                                error:(NSError**)error;
+
 - (BOOL)preloadEngine:(Pi0Engine)engine error:(NSError**)error;
 
 @end

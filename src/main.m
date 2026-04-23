@@ -357,6 +357,12 @@ static int cmd_pipeline(int argc, char** argv) {
                                      // (trades cycle += slack for potentially lower AE_conc via reduced
                                      // bandwidth contention during AE's last N ms)
                                      // and V time-slices into L's tail on the shared engine.
+    int asyncAEStepTrigger = -99;    // event-driven stagger. Sentinels:
+                                     //   -99 = disabled (use existing time-based controller)
+                                     //   -1  = fire signal at AE_t.start (equivalent to closed-loop
+                                     //         at offset=0; V_{t+1} races AE_t from the start)
+                                     //   0..9 = fire after Euler step K completes
+                                     // Intended for evaluating event-driven vs time-based stagger.
     for (int i = 8; i < argc; ) {
         const char* f = argv[i];
         if (strcmp(f, "--l-tp-n-ane") == 0) {
@@ -395,6 +401,10 @@ static int cmd_pipeline(int argc, char** argv) {
         } else if (strcmp(f, "--async-target-slack-ms") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
             targetSlackMs = atof(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(f, "--async-ae-step-trigger") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            asyncAEStepTrigger = atoi(argv[i + 1]);
             i += 2;
         } else {
             i = parse_common_flag(argc, argv, i, NULL, &vEng, &lEng, &aeEng,
@@ -565,11 +575,15 @@ static int cmd_pipeline(int argc, char** argv) {
         NSMutableArray* lDone = [NSMutableArray arrayWithCapacity:iters];
         NSMutableArray* lStarted = [NSMutableArray arrayWithCapacity:iters];
         NSMutableArray* aeStarted = [NSMutableArray arrayWithCapacity:iters];
+        // aeStepDone[t]: fired from inside AE_t's Euler loop after step
+        // asyncAEStepTrigger completes. V_{t+1} waits on it when the flag is set.
+        NSMutableArray* aeStepDone = [NSMutableArray arrayWithCapacity:iters];
         for (int i = 0; i < iters; ++i) {
             [vDone addObject:dispatch_semaphore_create(0)];
             [lDone addObject:dispatch_semaphore_create(0)];
             [lStarted addObject:dispatch_semaphore_create(0)];
             [aeStarted addObject:dispatch_semaphore_create(0)];
+            [aeStepDone addObject:dispatch_semaphore_create(0)];
         }
         double* lStartArr = (double*)calloc(iters, sizeof(double));
         double* aeStartArr = (double*)calloc(iters, sizeof(double));
@@ -582,6 +596,19 @@ static int cmd_pipeline(int argc, char** argv) {
         if (asyncVStagger && asyncAEAnchor) {
             fprintf(stderr, "error: --async-v-stagger and --async-ae-anchor are mutually exclusive\n");
             return 64;
+        }
+        BOOL asyncAEStep = (asyncAEStepTrigger != -99);
+        if (asyncAEStep && (asyncVStagger || asyncAEAnchor)) {
+            fprintf(stderr, "error: --async-ae-step-trigger is mutually exclusive with --async-v-stagger and --async-ae-anchor\n");
+            return 64;
+        }
+        if (asyncAEStep) {
+            if (asyncAEStepTrigger == -1) {
+                printf("[async-stagger] AE-step event (K=-1): V_{t+1} fires at AE_t.start (pre-loop signal)\n");
+            } else {
+                printf("[async-stagger] AE-step event: V_{t+1} waits on aeStepDone[t] after AE_t Euler step %d of 10\n",
+                       asyncAEStepTrigger);
+            }
         }
         if (asyncVStagger) {
             printf("[async-stagger] L-anchor: V_dur~%.1f%s, L_dur~%.1f%s → V_t fires at L_{t-1}_start + %.1f ms\n",
@@ -643,6 +670,13 @@ static int cmd_pipeline(int argc, char** argv) {
                     double now = bench_ms_now() - t_start;
                     double sleepMs = vTarget - now;
                     if (sleepMs > 0) usleep((useconds_t)(sleepMs * 1000.0));
+                } else if (asyncAEStep && idx > 0) {
+                    // Event-driven stagger: V_t blocks on the semaphore that AE_{t-1}
+                    // signals after its configured Euler step. No wall-clock estimate
+                    // needed; the phase-fraction offset self-calibrates to AE's actual
+                    // wall time under thermal drift.
+                    dispatch_semaphore_wait((dispatch_semaphore_t)aeStepDone[idx - 1],
+                                             DISPATCH_TIME_FOREVER);
                 }
                 NSError* e = nil;
                 tsVStartRel[idx] = bench_ms_now() - t_start;
@@ -675,19 +709,28 @@ static int cmd_pipeline(int argc, char** argv) {
                     tsAeStartRel[idx] = bench_ms_now() - t_start;
                     aeStartArr[idx] = tsAeStartRel[idx];
                     dispatch_semaphore_signal((dispatch_semaphore_t)aeStarted[idx]);
+                    // aeStepDone[idx] is signaled from inside AE's Euler loop
+                    // after step asyncAEStepTrigger completes; it's picked up
+                    // by V_{idx+1}'s dispatch. When the flag is off, the
+                    // semaphore is left unsignaled (no waiter blocks on it).
                     Pi0Tensor* a = [ae runWithPrefixK:useKV.k prefixV:useKV.v
-                                                state:state noise:noise engine:Ea error:&e];
+                                                state:state noise:noise engine:Ea
+                                          triggerStep:asyncAEStepTrigger
+                                          triggerSema:asyncAEStep ? (dispatch_semaphore_t)aeStepDone[idx] : nil
+                                                error:&e];
                     tsAeEndRel[idx] = bench_ms_now() - t_start;
                     (void)a;
                     if (e) fprintf(stderr, "async AE[%d] err: %s\n", idx, e.localizedDescription.UTF8String);
                 });
             } else {
-                // skipAE: still need to signal aeStarted so V doesn't deadlock if someone
-                // sets --async-ae-anchor on a skipAE run. Signal immediately after lDone.
+                // skipAE: still need to signal aeStarted + aeStepDone so V doesn't
+                // deadlock when --async-ae-anchor / --async-ae-step-trigger is set
+                // on a skipAE run. Signal both immediately after lDone.
                 dispatch_async(qAE, ^{
                     dispatch_semaphore_wait((dispatch_semaphore_t)lDone[idx], DISPATCH_TIME_FOREVER);
                     aeStartArr[idx] = bench_ms_now() - t_start;
                     dispatch_semaphore_signal((dispatch_semaphore_t)aeStarted[idx]);
+                    dispatch_semaphore_signal((dispatch_semaphore_t)aeStepDone[idx]);
                 });
             }
         }
