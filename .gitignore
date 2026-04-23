@@ -12,3 +12,11 @@ __pycache__/
 # Phase 2 experiment outputs — large regenerable mlpackages only.
 # Logs (.log/.txt) and notes (.md) are committed: small and the canonical record.
 experiments/*/outputs/
+
+# Raw per-iter telemetry — regenerable; large volume; changes every run.
+# Keep .tsv (summarized results) and .md (notes) checked in.
+experiments/*/results/*.jsonl
+experiments/*/results/*.json.gz
+experiments/*/results/pipeline_*.log
+experiments/*/results/full_sweep_*.log
+experiments/*/results/focused_sweep_*.log

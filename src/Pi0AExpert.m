@@ -225,11 +225,17 @@ static MLMultiArray* allocBacking(MLModel* m, NSString* outName, NSError** error
                                                             error:error];
         if (!or_) return nil;
 
+        // Euler step in fp32 to avoid the fp16 accumulator drift that put
+        // shipped AE at cos 0.9906 / max-diff 0.10 vs PyTorch fp32. State stays
+        // fp16 on disk; only the step accumulator widens.
         NSUInteger count = _xT.count;
         __fp16* xb = (__fp16*)_xT.array.dataPointer;
         const __fp16* vb = (const __fp16*)vTArr.dataPointer;
-        __fp16 dth = (__fp16)dt;
-        for (NSUInteger k = 0; k < count; ++k) xb[k] = xb[k] + dth * vb[k];
+        const float dt_f = dt;
+        for (NSUInteger k = 0; k < count; ++k) {
+            float acc = (float)xb[k] + dt_f * (float)vb[k];
+            xb[k] = (__fp16)acc;
+        }
 
         tScalar += dt;
     }

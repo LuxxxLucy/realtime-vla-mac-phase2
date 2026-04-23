@@ -343,6 +343,12 @@ static int cmd_pipeline(int argc, char** argv) {
     int lTpNAne = 191;
     const char* schedule = "parallel";  // or "chained"
     BOOL skipAE = NO;
+    const char* iterLogPath = NULL;  // optional per-iter timeline JSONL
+    BOOL asyncVStagger = NO;         // async mode: V_t starts at L_{t-1}_start + L_dur - V_dur
+                                     // so V_t finishes exactly as L_{t-1} ends → L stays back-to-back
+    double lDurOverrideMs = -1.0;    // if >=0, use this for stagger L_dur (instead of standalone warmup p50)
+    double vDurOverrideMs = -1.0;    // if >=0, use this for stagger V_dur
+                                     // and V time-slices into L's tail on the shared engine.
     for (int i = 8; i < argc; ) {
         const char* f = argv[i];
         if (strcmp(f, "--l-tp-n-ane") == 0) {
@@ -356,12 +362,37 @@ static int cmd_pipeline(int argc, char** argv) {
         } else if (strcmp(f, "--skip-ae") == 0) {
             skipAE = YES;
             i += 1;
+        } else if (strcmp(f, "--iter-log") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            iterLogPath = argv[i + 1];
+            i += 2;
+        } else if (strcmp(f, "--async-v-stagger") == 0) {
+            asyncVStagger = YES;
+            i += 1;
+        } else if (strcmp(f, "--async-stagger-l-ms") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            lDurOverrideMs = atof(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(f, "--async-stagger-v-ms") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            vDurOverrideMs = atof(argv[i + 1]);
+            i += 2;
         } else {
             i = parse_common_flag(argc, argv, i, NULL, &vEng, &lEng, &aeEng,
                                   &warmup, &iters, NULL);
         }
     }
-    BOOL chained = (strcmp(schedule, "chained") == 0);
+    // schedule modes:
+    //   parallel    : 3 queues, V ‖ L ‖ AE per iter, dispatch_group_wait barrier per iter.
+    //   chained     : 2 queues, (V→L) on qVL ‖ AE on qAE, barrier per iter.
+    //   vae_chained : 2 queues, (V→AE) on qVAE ‖ L on qL, barrier per iter.
+    //   async       : 3 queues, NO per-iter barrier — V_{n+1}/L_{n+1}/AE_{n+1} can start
+    //                 as soon as their queue completes the prior iter's same-stage work.
+    //                 AE_n waits on lDone[n-1] (KV from L_{n-1}). Per-engine duty cycle
+    //                 governs throughput: amortized cycle = max(ANE_busy, GPU_busy, CPU_busy).
+    BOOL chained    = (strcmp(schedule, "chained")     == 0);
+    BOOL vaeChained = (strcmp(schedule, "vae_chained") == 0);
+    BOOL asyncMode  = (strcmp(schedule, "async")       == 0);
 
     Pi0Engine Ev = engine_from_c(vEng);
     BOOL lIsTP = (strcmp(lEng, "tp") == 0);
@@ -460,24 +491,165 @@ static int cmd_pipeline(int argc, char** argv) {
     dispatch_queue_attr_t qosIA =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                 QOS_CLASS_USER_INTERACTIVE, 0);
-    dispatch_queue_t qV  = dispatch_queue_create("pi0.pipeline.v",  qosIA);
-    dispatch_queue_t qL  = dispatch_queue_create("pi0.pipeline.l",  qosIA);
-    dispatch_queue_t qVL = dispatch_queue_create("pi0.pipeline.vl", qosIA);
-    dispatch_queue_t qAE = dispatch_queue_create("pi0.pipeline.ae", qosIA);
+    dispatch_queue_t qV   = dispatch_queue_create("pi0.pipeline.v",   qosIA);
+    dispatch_queue_t qL   = dispatch_queue_create("pi0.pipeline.l",   qosIA);
+    dispatch_queue_t qVL  = dispatch_queue_create("pi0.pipeline.vl",  qosIA);
+    dispatch_queue_t qAE  = dispatch_queue_create("pi0.pipeline.ae",  qosIA);
+    dispatch_queue_t qVAE = dispatch_queue_create("pi0.pipeline.vae", qosIA);
 
-    printf("[pipeline] schedule=%s\n", chained ? "chained" : "parallel");
+    printf("[pipeline] schedule=%s\n",
+           chained ? "chained" : (vaeChained ? "vae_chained" : (asyncMode ? "async" : "parallel")));
 
     // Also track the actual wall-time of each stage inside the concurrent
     // loop so the gap between `cycle` and `max(V,L,AE)` is legible.
     double* tsVIn = calloc((size_t)iters, sizeof(double));
     double* tsLIn = calloc((size_t)iters, sizeof(double));
     double* tsAeIn = calloc((size_t)iters, sizeof(double));
+    // Per-iter absolute wall-clock starts/ends so we can correlate with an
+    // external asmonitor JSONL stream and produce a Gantt chart.
+    double* tsIterStartWall = calloc((size_t)iters, sizeof(double));
+    double* tsVStartRel  = calloc((size_t)iters, sizeof(double));
+    double* tsVEndRel    = calloc((size_t)iters, sizeof(double));
+    double* tsLStartRel  = calloc((size_t)iters, sizeof(double));
+    double* tsLEndRel    = calloc((size_t)iters, sizeof(double));
+    double* tsAeStartRel = calloc((size_t)iters, sizeof(double));
+    double* tsAeEndRel   = calloc((size_t)iters, sizeof(double));
 
     // Prime with a 'previous frame' K/V so AE has work the first iter.
     Pi0LPrefixKVResult* prevKV = lout;
 
-    for (int i = 0; i < iters; ++i) {
+    if (asyncMode) {
+        // Async pipeline — submit all iters up front, no per-iter barrier.
+        // Each engine queue (qV/qL/qAE) is serial: V_{n+1} starts as soon as
+        // V_n finishes; same for L and AE. AE_n waits on lDone[n-1] for KV
+        // (AE_0 uses initial `lout`).
+        //
+        // Per-stage standalone times govern duty cycle:
+        //   ANE busy/iter = V_ANE + (L's ANE-shard if TP, else L_ANE)
+        //   GPU busy/iter = (L's GPU-shard if TP, else L_GPU if applicable)
+        //   CPU busy/iter = AE
+        // Steady-state amortized cycle = max over engines of duty per iter,
+        // bounded by per-engine memory bandwidth contention.
+
+        // ARC-managed C array of KV slots: kvSlots[t] = L_t's output. AE_t reads it.
+        __strong Pi0LPrefixKVResult** kvSlots =
+            (__strong Pi0LPrefixKVResult**)calloc(iters, sizeof(Pi0LPrefixKVResult*));
+
+        // Strict within-frame dependency chain:  V_t → L_t → AE_t.
+        // - L_t waits on vDone[t] (V_t done) before starting.
+        // - AE_t waits on lDone[t] (L_t done) before starting.
+        // qV / qL / qAE are serial → blocks of the same engine run in iter order.
+        // The intra-frame deps + cross-iter queue pipelining give:
+        //   ANE busy/iter = V + L_ANE_shard;  GPU busy/iter = L_GPU_shard;
+        //   CPU busy/iter = AE;  ceiling = max of these.
+        NSMutableArray* vDone = [NSMutableArray arrayWithCapacity:iters];
+        NSMutableArray* lDone = [NSMutableArray arrayWithCapacity:iters];
+        NSMutableArray* lStarted = [NSMutableArray arrayWithCapacity:iters];
+        for (int i = 0; i < iters; ++i) {
+            [vDone addObject:dispatch_semaphore_create(0)];
+            [lDone addObject:dispatch_semaphore_create(0)];
+            [lStarted addObject:dispatch_semaphore_create(0)];
+        }
+        double* lStartArr = (double*)calloc(iters, sizeof(double));
+        // Estimates from the sequential warmup phase (single-engine standalone).
+        // Override with measured concurrent p50 via --async-stagger-{l,v}-ms when you
+        // have a prior async run's [concurrent.l]/[concurrent.v] to feed back.
+        double lDurEst = lDurOverrideMs >= 0 ? lDurOverrideMs : sL.p50;
+        double vDurEst = vDurOverrideMs >= 0 ? vDurOverrideMs : sV.p50;
+        if (asyncVStagger) {
+            printf("[async-stagger] V_dur~%.1f%s, L_dur~%.1f%s → V_t fires at L_{t-1}_start + %.1f ms\n",
+                   vDurEst, vDurOverrideMs >= 0 ? " (override)" : "",
+                   lDurEst, lDurOverrideMs >= 0 ? " (override)" : "",
+                   lDurEst - vDurEst);
+        }
+
+        double t_start = bench_ms_now();
+
+        for (int i = 0; i < iters; ++i) {
+            const int idx = i;
+            dispatch_async(qV, ^{
+                if (asyncVStagger && idx > 0) {
+                    dispatch_semaphore_wait((dispatch_semaphore_t)lStarted[idx - 1], DISPATCH_TIME_FOREVER);
+                    double prevLStart = lStartArr[idx - 1];
+                    double vTarget = prevLStart + lDurEst - vDurEst;
+                    double now = bench_ms_now() - t_start;
+                    double sleepMs = vTarget - now;
+                    if (sleepMs > 0) usleep((useconds_t)(sleepMs * 1000.0));
+                }
+                NSError* e = nil;
+                tsVStartRel[idx] = bench_ms_now() - t_start;
+                Pi0Tensor* r = [v runWithImage:img engine:Ev error:&e];
+                tsVEndRel[idx] = bench_ms_now() - t_start;
+                (void)r;
+                dispatch_semaphore_signal((dispatch_semaphore_t)vDone[idx]);
+                if (e) fprintf(stderr, "async V[%d] err: %s\n", idx, e.localizedDescription.UTF8String);
+            });
+            dispatch_async(qL, ^{
+                // Strict within-frame dep: L_t needs V_t.
+                dispatch_semaphore_wait((dispatch_semaphore_t)vDone[idx], DISPATCH_TIME_FOREVER);
+                NSError* e = nil;
+                tsLStartRel[idx] = bench_ms_now() - t_start;
+                lStartArr[idx] = tsLStartRel[idx];
+                dispatch_semaphore_signal((dispatch_semaphore_t)lStarted[idx]);
+                Pi0LPrefixKVResult* kv = runL(pIn, &e);
+                kvSlots[idx] = kv;
+                tsLEndRel[idx] = bench_ms_now() - t_start;
+                dispatch_semaphore_signal((dispatch_semaphore_t)lDone[idx]);
+                if (e) fprintf(stderr, "async L[%d] err: %s\n", idx, e.localizedDescription.UTF8String);
+            });
+            if (!skipAE) {
+                dispatch_async(qAE, ^{
+                    // Strict within-frame dep: AE_t needs L_t (current frame's KV).
+                    dispatch_semaphore_wait((dispatch_semaphore_t)lDone[idx], DISPATCH_TIME_FOREVER);
+                    Pi0LPrefixKVResult* useKV = kvSlots[idx];
+                    if (!useKV) useKV = lout;  // defensive
+                    NSError* e = nil;
+                    tsAeStartRel[idx] = bench_ms_now() - t_start;
+                    Pi0Tensor* a = [ae runWithPrefixK:useKV.k prefixV:useKV.v
+                                                state:state noise:noise engine:Ea error:&e];
+                    tsAeEndRel[idx] = bench_ms_now() - t_start;
+                    (void)a;
+                    if (e) fprintf(stderr, "async AE[%d] err: %s\n", idx, e.localizedDescription.UTF8String);
+                });
+            }
+        }
+
+        // Drain queues.
+        dispatch_sync(qV,  ^{});
+        dispatch_sync(qL,  ^{});
+        if (!skipAE) dispatch_sync(qAE, ^{});
+
+        double total_ms = bench_ms_now() - t_start;
+        // Zero out __strong slots so ARC releases each held KV result, then free.
+        for (int i = 0; i < iters; ++i) kvSlots[i] = nil;
+        free(kvSlots);
+        free(lStartArr);
+        // vDone, lDone, lStarted (NSMutableArray) are ARC-managed.
+
+        // Populate iter-log compatible fields. Per-iter "cycle" = AE end delta.
+        // tsIterStartWall: store a single anchored wall time, then record
+        // each iter's V_start absolute relative to first V.
+        struct timespec wall_anchor;
+        clock_gettime(CLOCK_REALTIME, &wall_anchor);
+        double wall_anchor_s = (double)wall_anchor.tv_sec + (double)wall_anchor.tv_nsec / 1e9
+                              - total_ms / 1000.0;
+        for (int i = 0; i < iters; ++i) {
+            tsIterStartWall[i] = wall_anchor_s + tsVStartRel[i] / 1000.0;
+            tsVIn[i]  = tsVEndRel[i]  - tsVStartRel[i];
+            tsLIn[i]  = tsLEndRel[i]  - tsLStartRel[i];
+            tsAeIn[i] = tsAeEndRel[i] - tsAeStartRel[i];
+            tsCycle[i] = (i == 0) ? tsAeEndRel[0]
+                                  : (tsAeEndRel[i] - tsAeEndRel[i - 1]);
+        }
+
+        printf("[async] %d iters in %.1f ms — amortized cycle = %.2f ms / %.2f Hz\n",
+               iters, total_ms, total_ms / iters, 1000.0 * iters / total_ms);
+        printf("[async] per-iter throughput cycle (AE end deltas): p50 will reflect steady state\n");
+    } else for (int i = 0; i < iters; ++i) {
         double s0 = bench_ms_now();
+        struct timespec wall_now;
+        clock_gettime(CLOCK_REALTIME, &wall_now);
+        tsIterStartWall[i] = (double)wall_now.tv_sec + (double)wall_now.tv_nsec / 1e9;
         dispatch_group_t g = dispatch_group_create();
 
         __block Pi0Tensor* nextV = nil;
@@ -485,6 +657,9 @@ static int cmd_pipeline(int argc, char** argv) {
         __block Pi0Tensor* actions = nil;
         __block NSError* vErr = nil; __block NSError* lErr = nil; __block NSError* aErr = nil;
         __block double vIn = 0, lIn = 0, aeIn = 0;
+        __block double vStartRel = 0, vEndRel = 0;
+        __block double lStartRel = 0, lEndRel = 0;
+        __block double aStartRel = 0, aEndRel = 0;
 
         if (chained) {
             dispatch_group_async(g, qVL, ^{
@@ -495,26 +670,68 @@ static int cmd_pipeline(int argc, char** argv) {
                 double lb = bench_ms_now();
                 vIn = vb - va;
                 lIn = lb - vb;
+                vStartRel = va - s0;  vEndRel = vb - s0;
+                lStartRel = vb - s0;  lEndRel = lb - s0;
+            });
+            if (!skipAE) {
+                dispatch_group_async(g, qAE, ^{
+                    double aa = bench_ms_now();
+                    actions = [ae runWithPrefixK:prevKV.k prefixV:prevKV.v
+                                           state:state noise:noise engine:Ea error:&aErr];
+                    double ab = bench_ms_now();
+                    aeIn = ab - aa;
+                    aStartRel = aa - s0; aEndRel = ab - s0;
+                });
+            }
+        } else if (vaeChained) {
+            // 2-thread: V→AE serial on qVAE; L on qL.
+            // Best when V+AE < L, e.g. V-ANE (36) + AE-CPU (255) = 291 < L-TP (~280).
+            dispatch_group_async(g, qVAE, ^{
+                double va = bench_ms_now();
+                nextV = [v runWithImage:img engine:Ev error:&vErr];
+                double vb = bench_ms_now();
+                vIn = vb - va;
+                vStartRel = va - s0; vEndRel = vb - s0;
+                if (skipAE) return;
+                double aa = bench_ms_now();
+                actions = [ae runWithPrefixK:prevKV.k prefixV:prevKV.v
+                                       state:state noise:noise engine:Ea error:&aErr];
+                double ab = bench_ms_now();
+                aeIn = ab - aa;
+                aStartRel = aa - s0; aEndRel = ab - s0;
+            });
+            dispatch_group_async(g, qL, ^{
+                double la = bench_ms_now();
+                nextKV = runL(pIn, &lErr);
+                double lb = bench_ms_now();
+                lIn = lb - la;
+                lStartRel = la - s0; lEndRel = lb - s0;
             });
         } else {
             dispatch_group_async(g, qV, ^{
                 double va = bench_ms_now();
                 nextV = [v runWithImage:img engine:Ev error:&vErr];
-                vIn = bench_ms_now() - va;
+                double vb = bench_ms_now();
+                vIn = vb - va;
+                vStartRel = va - s0; vEndRel = vb - s0;
             });
             dispatch_group_async(g, qL, ^{
                 double la = bench_ms_now();
                 nextKV = runL(pIn, &lErr);
-                lIn = bench_ms_now() - la;
+                double lb = bench_ms_now();
+                lIn = lb - la;
+                lStartRel = la - s0; lEndRel = lb - s0;
             });
-        }
-        if (!skipAE) {
-            dispatch_group_async(g, qAE, ^{
-                double aa = bench_ms_now();
-                actions = [ae runWithPrefixK:prevKV.k prefixV:prevKV.v
-                                       state:state noise:noise engine:Ea error:&aErr];
-                aeIn = bench_ms_now() - aa;
-            });
+            if (!skipAE) {
+                dispatch_group_async(g, qAE, ^{
+                    double aa = bench_ms_now();
+                    actions = [ae runWithPrefixK:prevKV.k prefixV:prevKV.v
+                                           state:state noise:noise engine:Ea error:&aErr];
+                    double ab = bench_ms_now();
+                    aeIn = ab - aa;
+                    aStartRel = aa - s0; aEndRel = ab - s0;
+                });
+            }
         }
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
 
@@ -526,7 +743,35 @@ static int cmd_pipeline(int argc, char** argv) {
         prevKV = nextKV;
         tsCycle[i] = bench_ms_now() - s0;
         tsVIn[i] = vIn; tsLIn[i] = lIn; tsAeIn[i] = aeIn;
+        tsVStartRel[i]  = vStartRel;  tsVEndRel[i]  = vEndRel;
+        tsLStartRel[i]  = lStartRel;  tsLEndRel[i]  = lEndRel;
+        tsAeStartRel[i] = aStartRel;  tsAeEndRel[i] = aEndRel;
     }
+
+    if (iterLogPath) {
+        FILE* lf = fopen(iterLogPath, "w");
+        if (lf) {
+            for (int i = 0; i < iters; ++i) {
+                fprintf(lf,
+                    "{\"iter\":%d,\"wall_start\":%.6f,\"cycle_ms\":%.4f,"
+                    "\"v_start_ms\":%.4f,\"v_end_ms\":%.4f,"
+                    "\"l_start_ms\":%.4f,\"l_end_ms\":%.4f,"
+                    "\"ae_start_ms\":%.4f,\"ae_end_ms\":%.4f}\n",
+                    i, tsIterStartWall[i], tsCycle[i],
+                    tsVStartRel[i],  tsVEndRel[i],
+                    tsLStartRel[i],  tsLEndRel[i],
+                    tsAeStartRel[i], tsAeEndRel[i]);
+            }
+            fclose(lf);
+            printf("[pipeline] iter log written: %s\n", iterLogPath);
+        } else {
+            fprintf(stderr, "warning: could not open %s for write\n", iterLogPath);
+        }
+    }
+    free(tsIterStartWall);
+    free(tsVStartRel);  free(tsVEndRel);
+    free(tsLStartRel);  free(tsLEndRel);
+    free(tsAeStartRel); free(tsAeEndRel);
     bench_stats_t sVIn  = bench_compute(tsVIn,  (size_t)iters);
     bench_stats_t sLIn  = bench_compute(tsLIn,  (size_t)iters);
     bench_stats_t sAeIn = bench_compute(tsAeIn, (size_t)iters);

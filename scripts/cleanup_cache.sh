@@ -84,12 +84,35 @@
 set -eu
 
 BUNDLE_CACHE="$HOME/Library/Caches/pi0_cli/com.apple.e5rt.e5bundlecache"
+PI0_PERSIST="$HOME/Library/Caches/pi0_cli/coreml-cache"
+PYTHON_BUNDLE="$HOME/Library/Caches/python/com.apple.e5rt.e5bundlecache"
 TMPDIR_ROOT="$(getconf DARWIN_USER_TEMP_DIR)"
 
 before_bundle=0
 if [ -d "$BUNDLE_CACHE" ]; then
     before_bundle=$(du -sk "$BUNDLE_CACHE" 2>/dev/null | awk '{print $1}')
     rm -rf "$BUNDLE_CACHE"
+fi
+# Python's e5rt cache (created by uv-run python loading mlpackages during
+# export validation). Same lifecycle as pi0_cli's bundle cache; not touched
+# previously and grew to 47 GB during a 9-split sweep.
+before_python=0
+if [ -d "$PYTHON_BUNDLE" ]; then
+    before_python=$(du -sk "$PYTHON_BUNDLE" 2>/dev/null | awk '{print $1}')
+    rm -rf "$PYTHON_BUNDLE"
+fi
+# pi0_cli's persistent compile cache (Path-B style). DO NOT wipe between
+# every split: empirically, after-wipe runs measure 4-5x slower L (gpu/ane
+# stay at 0W during L, indicating CPU fallback — the cache miss path
+# produces a degraded compile). Wipe ONLY when free disk falls below
+# 25 GB, which covers ~3 split worth of headroom.
+free_kb=$(df -k / | awk 'NR==2 {print $4}')
+free_gb=$((free_kb / 1024 / 1024))
+before_persist=0
+if [ -d "$PI0_PERSIST" ] && [ $free_gb -lt 25 ]; then
+    before_persist=$(du -sk "$PI0_PERSIST" 2>/dev/null | awk '{print $1}')
+    rm -rf "$PI0_PERSIST"
+    echo "[cleanup] pi0_persist wipe TRIGGERED (free=${free_gb}GB < 25GB)"
 fi
 
 before_tmp=0
@@ -105,6 +128,8 @@ fi
 mb() { awk -v k="$1" 'BEGIN{printf "%.1f", k/1024}'; }
 
 printf '[cleanup] e5bundlecache : freed %s MB (%s)\n' "$(mb "$before_bundle")" "$BUNDLE_CACHE"
+printf '[cleanup] python e5     : freed %s MB (%s)\n' "$(mb "$before_python")" "$PYTHON_BUNDLE"
+printf '[cleanup] pi0 persist   : freed %s MB (%s)\n' "$(mb "$before_persist")" "$PI0_PERSIST"
 printf '[cleanup] /var/folders  : freed %s MB across %s .mlmodelc dirs\n' "$(mb "$before_tmp")" "$tmp_n"
 
 free=$(df -k / | awk 'NR==2 {print $4}')
