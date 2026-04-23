@@ -346,8 +346,16 @@ static int cmd_pipeline(int argc, char** argv) {
     const char* iterLogPath = NULL;  // optional per-iter timeline JSONL
     BOOL asyncVStagger = NO;         // async mode: V_t starts at L_{t-1}_start + L_dur - V_dur
                                      // so V_t finishes exactly as L_{t-1} ends → L stays back-to-back
+    BOOL asyncAEAnchor = NO;         // async AE-priority: V_t at AE_{t-1}_start + AE - V - L
+                                     // so V_t + L_t complete just as AE_{t-1} ends → AE stays back-to-back
     double lDurOverrideMs = -1.0;    // if >=0, use this for stagger L_dur (instead of standalone warmup p50)
     double vDurOverrideMs = -1.0;    // if >=0, use this for stagger V_dur
+    double aeDurOverrideMs = -1.0;   // AE anchor only: AE_dur estimate (required if --async-ae-anchor set
+                                     // and prior AE standalone p50 is not representative)
+    double targetSlackMs = 0.0;      // AE anchor closed-loop: target slack = AE_{t-1}.end − L_t.end.
+                                     // 0 = minimize cycle (AE back-to-back); >0 = leave clean AE tail
+                                     // (trades cycle += slack for potentially lower AE_conc via reduced
+                                     // bandwidth contention during AE's last N ms)
                                      // and V time-slices into L's tail on the shared engine.
     for (int i = 8; i < argc; ) {
         const char* f = argv[i];
@@ -376,6 +384,17 @@ static int cmd_pipeline(int argc, char** argv) {
         } else if (strcmp(f, "--async-stagger-v-ms") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
             vDurOverrideMs = atof(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(f, "--async-ae-anchor") == 0) {
+            asyncAEAnchor = YES;
+            i += 1;
+        } else if (strcmp(f, "--async-stagger-ae-ms") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            aeDurOverrideMs = atof(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(f, "--async-target-slack-ms") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "flag %s needs value\n", f); return 64; }
+            targetSlackMs = atof(argv[i + 1]);
             i += 2;
         } else {
             i = parse_common_flag(argc, argv, i, NULL, &vEng, &lEng, &aeEng,
@@ -545,22 +564,51 @@ static int cmd_pipeline(int argc, char** argv) {
         NSMutableArray* vDone = [NSMutableArray arrayWithCapacity:iters];
         NSMutableArray* lDone = [NSMutableArray arrayWithCapacity:iters];
         NSMutableArray* lStarted = [NSMutableArray arrayWithCapacity:iters];
+        NSMutableArray* aeStarted = [NSMutableArray arrayWithCapacity:iters];
         for (int i = 0; i < iters; ++i) {
             [vDone addObject:dispatch_semaphore_create(0)];
             [lDone addObject:dispatch_semaphore_create(0)];
             [lStarted addObject:dispatch_semaphore_create(0)];
+            [aeStarted addObject:dispatch_semaphore_create(0)];
         }
         double* lStartArr = (double*)calloc(iters, sizeof(double));
+        double* aeStartArr = (double*)calloc(iters, sizeof(double));
         // Estimates from the sequential warmup phase (single-engine standalone).
-        // Override with measured concurrent p50 via --async-stagger-{l,v}-ms when you
-        // have a prior async run's [concurrent.l]/[concurrent.v] to feed back.
+        // Override with measured concurrent p50 via --async-stagger-{l,v,ae}-ms when you
+        // have a prior async run's [concurrent.{l,v,ae}] to feed back.
         double lDurEst = lDurOverrideMs >= 0 ? lDurOverrideMs : sL.p50;
         double vDurEst = vDurOverrideMs >= 0 ? vDurOverrideMs : sV.p50;
+        double aeDurEst = aeDurOverrideMs >= 0 ? aeDurOverrideMs : sAE.p50;
+        if (asyncVStagger && asyncAEAnchor) {
+            fprintf(stderr, "error: --async-v-stagger and --async-ae-anchor are mutually exclusive\n");
+            return 64;
+        }
         if (asyncVStagger) {
-            printf("[async-stagger] V_dur~%.1f%s, L_dur~%.1f%s → V_t fires at L_{t-1}_start + %.1f ms\n",
+            printf("[async-stagger] L-anchor: V_dur~%.1f%s, L_dur~%.1f%s → V_t fires at L_{t-1}_start + %.1f ms\n",
                    vDurEst, vDurOverrideMs >= 0 ? " (override)" : "",
                    lDurEst, lDurOverrideMs >= 0 ? " (override)" : "",
                    lDurEst - vDurEst);
+        }
+        // Closed-loop AE-anchor state: offset starts from standalone estimate, then
+        // adapts each iter based on observed slack = AE_{t-2}.end - L_{t-1}.end.
+        // slack > 0: L ended early (AE bottleneck) → can delay V more → offset += α·slack
+        // slack < 0: L ended late (V+L bottleneck) → fire V earlier → offset += α·slack
+        // Converges to offset* where L_t.end ≈ AE_{t-1}.end.
+        // Seed offset targets slack = target_slack: L_t.end arrives target_slack ms
+        // before AE_{t-1}.end. Cycle = AE_dur + max(0, -observed_slack) ≈ AE_dur when
+        // controller converges and target_slack provides safety margin.
+        __block double currentAeOffset = aeDurEst - vDurEst - lDurEst - targetSlackMs;
+        if (currentAeOffset < 0) currentAeOffset = 0;
+        const double offsetAlpha = 0.5;
+        if (asyncAEAnchor) {
+            printf("[async-stagger] AE-anchor closed-loop: seed offset %.1f ms (AE~%.1f%s - V~%.1f - L~%.1f - slack_target~%.1f), α=%.2f\n",
+                   currentAeOffset,
+                   aeDurEst, aeDurOverrideMs >= 0 ? " override" : "",
+                   vDurEst, lDurEst, targetSlackMs,
+                   offsetAlpha);
+            if (aeDurEst - vDurEst - lDurEst - targetSlackMs < 0) {
+                printf("[async-stagger] note: seed AE_dur < V+L+slack_target → offset clamped to 0, controller will adapt as AE_conc measures come in\n");
+            }
         }
 
         double t_start = bench_ms_now();
@@ -572,6 +620,26 @@ static int cmd_pipeline(int argc, char** argv) {
                     dispatch_semaphore_wait((dispatch_semaphore_t)lStarted[idx - 1], DISPATCH_TIME_FOREVER);
                     double prevLStart = lStartArr[idx - 1];
                     double vTarget = prevLStart + lDurEst - vDurEst;
+                    double now = bench_ms_now() - t_start;
+                    double sleepMs = vTarget - now;
+                    if (sleepMs > 0) usleep((useconds_t)(sleepMs * 1000.0));
+                } else if (asyncAEAnchor && idx > 0) {
+                    // AE-priority stagger: V_t fires at AE_{t-1}_start + currentAeOffset
+                    // so V+L completes just as AE_{t-1} ends → AE stays back-to-back.
+                    // currentAeOffset is updated by the closed-loop controller on each iter ≥ 2
+                    // from observed slack = aeEnd[idx-2] - lEnd[idx-1].
+                    dispatch_semaphore_wait((dispatch_semaphore_t)aeStarted[idx - 1], DISPATCH_TIME_FOREVER);
+                    if (idx >= 2) {
+                        // Both AE_{idx-2} and L_{idx-1} completed before AE_{idx-1} could start
+                        // (AE queue serial + within-frame L_t→AE_t dep), so their end times
+                        // are populated. Update offset using last observed slack error.
+                        double slack = tsAeEndRel[idx - 2] - tsLEndRel[idx - 1];
+                        double error = slack - targetSlackMs;
+                        currentAeOffset += offsetAlpha * error;
+                        if (currentAeOffset < 0) currentAeOffset = 0;
+                    }
+                    double prevAeStart = aeStartArr[idx - 1];
+                    double vTarget = prevAeStart + currentAeOffset;
                     double now = bench_ms_now() - t_start;
                     double sleepMs = vTarget - now;
                     if (sleepMs > 0) usleep((useconds_t)(sleepMs * 1000.0));
@@ -605,11 +673,21 @@ static int cmd_pipeline(int argc, char** argv) {
                     if (!useKV) useKV = lout;  // defensive
                     NSError* e = nil;
                     tsAeStartRel[idx] = bench_ms_now() - t_start;
+                    aeStartArr[idx] = tsAeStartRel[idx];
+                    dispatch_semaphore_signal((dispatch_semaphore_t)aeStarted[idx]);
                     Pi0Tensor* a = [ae runWithPrefixK:useKV.k prefixV:useKV.v
                                                 state:state noise:noise engine:Ea error:&e];
                     tsAeEndRel[idx] = bench_ms_now() - t_start;
                     (void)a;
                     if (e) fprintf(stderr, "async AE[%d] err: %s\n", idx, e.localizedDescription.UTF8String);
+                });
+            } else {
+                // skipAE: still need to signal aeStarted so V doesn't deadlock if someone
+                // sets --async-ae-anchor on a skipAE run. Signal immediately after lDone.
+                dispatch_async(qAE, ^{
+                    dispatch_semaphore_wait((dispatch_semaphore_t)lDone[idx], DISPATCH_TIME_FOREVER);
+                    aeStartArr[idx] = bench_ms_now() - t_start;
+                    dispatch_semaphore_signal((dispatch_semaphore_t)aeStarted[idx]);
                 });
             }
         }
@@ -624,7 +702,8 @@ static int cmd_pipeline(int argc, char** argv) {
         for (int i = 0; i < iters; ++i) kvSlots[i] = nil;
         free(kvSlots);
         free(lStartArr);
-        // vDone, lDone, lStarted (NSMutableArray) are ARC-managed.
+        free(aeStartArr);
+        // vDone, lDone, lStarted, aeStarted (NSMutableArray) are ARC-managed.
 
         // Populate iter-log compatible fields. Per-iter "cycle" = AE end delta.
         // tsIterStartWall: store a single anchored wall time, then record
@@ -781,11 +860,19 @@ static int cmd_pipeline(int argc, char** argv) {
     free(tsVIn); free(tsLIn); free(tsAeIn);
     bench_stats_t sCy = bench_compute(tsCycle, (size_t)iters);
     bench_print("pipeline.concurrent_cycle", &sCy);
+    // Steady-state cycle: drop pipeline-fill iters. Async mode's first ~3 iters
+    // are fill (AE_0's "cycle" is absolute end time, not a delta); parallel's
+    // first iter has cold caches. Skip 5 iters when we have >= 15 samples.
+    int skipIters = (iters >= 15) ? 5 : 0;
+    bench_stats_t sCySS = bench_compute(tsCycle + skipIters, (size_t)(iters - skipIters));
+    bench_print("pipeline.steady_state_cycle", &sCySS);
     printf("[pipeline] theoretical steady-state ceiling = max(V,L,AE) = %.1f ms  (Hz=%.2f)\n",
            fmax(fmax(sV.p50, sL.p50), sAE.p50),
            1000.0 / fmax(fmax(sV.p50, sL.p50), sAE.p50));
-    printf("[pipeline] measured concurrent p50       = %.1f ms  (Hz=%.2f)\n",
+    printf("[pipeline] measured concurrent p50           = %.1f ms  (Hz=%.2f)\n",
            sCy.p50, 1000.0 / sCy.p50);
+    printf("[pipeline] steady-state p50 (skip %d warmup) = %.1f ms  (Hz=%.2f)\n",
+           skipIters, sCySS.p50, 1000.0 / sCySS.p50);
 
     // Write JSON summary.
     char path[1024];
@@ -798,14 +885,15 @@ static int cmd_pipeline(int argc, char** argv) {
                 "  \"v_p50\": %.4f, \"l_p50\": %.4f, \"ae_p50\": %.4f,\n"
                 "  \"seq_total_p50\": %.4f,\n"
                 "  \"concurrent_cycle_p50\": %.4f,\n"
+                "  \"steady_state_cycle_p50\": %.4f,\n"
                 "  \"ceiling_p50\": %.4f,\n"
-                "  \"n\": %zu\n"
+                "  \"n\": %zu, \"skip_iters\": %d\n"
                 "}\n",
                 vEng, lEng, aeEng,
                 sV.p50, sL.p50, sAE.p50,
-                sSeq.p50, sCy.p50,
+                sSeq.p50, sCy.p50, sCySS.p50,
                 fmax(fmax(sV.p50, sL.p50), sAE.p50),
-                sCy.n);
+                sCy.n, skipIters);
         fclose(f);
     }
 
